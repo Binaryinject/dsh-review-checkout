@@ -2328,8 +2328,8 @@ test('the editor chip shows the shell’s own application icons', async () => {
 test('editor probing runs once, not on every review-tab visit', async () => {
   const editorCalls = []
   const file = { path: 'src/a.js', name: 'a.js', cwd: 'D:/ws', ops: 1, writes: 0, edits: 1, added: 1, removed: 0, lastTime: 9 }
-  const c = loadRealClient(async (endpoint) => {
-    if (endpoint === 'editors') { editorCalls.push(1); return { editors: [{ id: 'vscode', name: 'Visual Studio Code', detected: true }] } }
+  const c = loadRealClient(async (endpoint, payload) => {
+    if (endpoint === 'editors') { editorCalls.push(payload); return { editors: [{ id: 'vscode', name: 'Visual Studio Code', detected: true }] } }
     if (endpoint === 'summary') return { files: [file], latestTurn: 5 }
     if (endpoint === 'turn') return { turn: 5, files: [file] }
     if (endpoint === 'session/list') return { result: { ok: true, value: { items: [{ sessionId: 'session-root', cwd: 'D:/ws', projections: { asOfSeq: 1 } }] } } }
@@ -2341,6 +2341,7 @@ test('editor probing runs once, not on every review-tab visit', async () => {
   let tree = null
   for (let visit = 0; visit < 3; visit++) { tree = draw(); await new Promise((r) => setTimeout(r, 60)) }
   assert.equal(editorCalls.length, 1, 'the probe runs once for the session, not on every visit')
+  assert.equal(editorCalls[0] && editorCalls[0].refresh, false, 'initial probe uses cached host detection')
   // …and the picker offers an explicit re-probe for after installing something new.
   const pickerOf = (t) => c.render(c.collect(t, 'cdx-toolbar-editor')[0].children[0])
   pickerOf(tree) // mounting the picker must not probe again
@@ -2351,6 +2352,7 @@ test('editor probing runs once, not on every review-tab visit', async () => {
   rescan.props.onClick()
   await new Promise((r) => setTimeout(r, 20))
   assert.equal(editorCalls.length, 2, 'the re-probe entry asks the host again')
+  assert.equal(editorCalls[1] && editorCalls[1].refresh, true, 'rescan forwards refresh: true to the host')
 })
 
 test('the review tab label is plain text the shell can measure and project', () => {

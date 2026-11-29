@@ -10,7 +10,7 @@ import {
   detectEditors, diffHunks, diffLines, exactSideOf, fullSideOf, gcBlobs, isGitIgnored,
   isInsideOpenWorkspace, isSafeRecordedPath, latestWindowOf, loadSessions, loadShards, loadStateInto, merge3,
   offloadInlineSnapshots, opCounts, openWorkspaceRoots, opInLatestWindow, packText, previewRowsOf,
-  readBlob, readPluginSettings, readReviewPrefs, rebuildCutSides, resetGitIgnoreCache, revertTextOf, serializeSessions, sessionUsage,
+  readBlob, readPluginSettings, readReviewPrefs, rebuildCutSides, resetEditorCache, resetGitIgnoreCache, revertTextOf, serializeSessions, sessionUsage,
   sessionWorkspaceRoot, setActiveStateDir, settingsFilePath, shardNameOf, shrinkForShard, splitLines,
   stateDirPath, statsOf, storeBlob, unrecoverableCut, unpackText, withinTree, writeJsonAtomicSync,
   writePluginSettings, writeReviewPrefs, wsKey, ZH_THINKING_ORDER, ZH_THINKING_RULE, ZH_THINKING_SECTION,
@@ -227,6 +227,7 @@ function writeTempState(serialized) {
 
 test('detectEditors returns a well-formed list without throwing', () => {
   // Detects real platform commands; must not throw in any environment.
+  resetEditorCache()
   const eds = detectEditors()
   assert.ok(Array.isArray(eds) && eds.length > 0)
   for (const ed of eds) {
@@ -234,6 +235,34 @@ test('detectEditors returns a well-formed list without throwing', () => {
     assert.equal(typeof ed.name, 'string')
     assert.equal(typeof ed.detected, 'boolean')
     assert.equal(typeof ed.openArgs, 'function')
+  }
+  assert.equal(detectEditors(), eds, 'repeated calls hit the 60s cache')
+  const refreshed = detectEditors(true)
+  assert.notEqual(refreshed, eds, 'refresh=true bypasses the cache')
+  assert.equal(refreshed.length, eds.length)
+  resetEditorCache()
+  const afterReset = detectEditors()
+  assert.notEqual(afterReset, refreshed, 'resetEditorCache clears the cache')
+})
+
+test('every Windows subprocess call in lib/index.js hides its console window', () => {
+  // Regression guard for issue #6: a GUI host (no conhost) spawning where.exe or
+  // explorer.exe without windowsHide: true pops flashing black console windows.
+  const src = readFileSync(new URL('../lib/index.js', import.meta.url), 'utf8')
+  const lines = src.split(/\r?\n/)
+  const calls = []
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]
+    if (!/\b(execFileSync|spawn)\s*\(/.test(line)) continue
+    if (/^\s*\/\//.test(line) || /^\s*\*/.test(line)) continue
+    const block = lines.slice(i, i + 10).join('\n')
+    // Non-Windows-only branches (`open` on darwin, `fc-list` / `xdg-open` on POSIX) are excluded.
+    if (/platform === 'darwin'/.test(line) || /\b(fc-list|xdg-open)\b/.test(line)) continue
+    calls.push({ line: i + 1, block })
+  }
+  assert.ok(calls.length >= 6, 'expected all host subprocess call sites to be checked')
+  for (const c of calls) {
+    assert.match(c.block, /windowsHide:\s*true/, `missing windowsHide: true near lib/index.js:${c.line}`)
   }
 })
 
