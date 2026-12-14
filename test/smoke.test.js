@@ -786,8 +786,9 @@ function loadRealClient(rpc, opts = {}) {
   // slot's kind (0.1.6 turned conversation.chat.turnTail from chain into list).
   const listSlots = new Set(['conversation.chat.turnTail', 'conversation.composer.dock'])
   exports.apply({
-    get: (n) => (n === 'connection' ? conn : n === 'sessions' ? sessionsSvc : n === 'remote.session' ? (opts.remoteSession || undefined) : undefined),
+    get: (n) => (n === 'connection' ? conn : n === 'sessions' ? sessionsSvc : n === 'remote.session' ? (opts.remoteSession || undefined) : n === 'locale' ? (opts.locale || undefined) : undefined),
     effect: (fn) => { const d = fn(); if (typeof d === 'function') d(); return () => {} },
+    on: () => () => {},
     slots: {
       inject: (n, cb) => { cb() },
       register: (def, Comp) => {
@@ -856,8 +857,10 @@ test('client bundle wiring: host data drives badge + list, empty host falls back
       tree = c.render(view.Comp({ sessionId: 'session-root' }))
       await settle()
     }
-    // 44.x projects the tab label as TEXT (`label: string | (() => string)`); ours is
-    // a constant, and the count deliberately stays off the tab.
+    // 44.x projects the tab label as TEXT and re-reads a thunk on every projection
+    // (`label: string | (() => string)`, `resolveSlotLabel`); ours is a thunk over
+    // the shell's locale service, so it reads as `zh` where no locale is bound.
+    // The count deliberately stays off the tab.
     const rawLabel = view.def.label
     const labelText = String(typeof rawLabel === 'function' ? rawLabel() : rawLabel)
     // The session-wide list lives in the 'all' ("全部修改") scope; the default
@@ -877,7 +880,8 @@ test('client bundle wiring: host data drives badge + list, empty host falls back
   assert.deepEqual(host.c.collect(host.tree, 'cdx-fl-item').map((r) => r.props.title), ['sub-1.js', 'sub-2.js', 'sub-3.js'], 'turn scope shows the turn payload')
   assert.equal(host.allTitles.filter((t) => t === 'sub-1.js').length, 1, 'a parent+subagent file is one row, not two')
   assert.deepEqual(host.allTitles.slice().sort(), ['local-only.js', 'sub-1.js', 'sub-2.js', 'sub-3.js'], 'host rows win per path; a transcript-only path is kept')
-  assert.equal(host.labelText, '审查', 'the tab label is constant text; the count stays off the tab')
+  assert.equal(typeof host.c.slotComp('conversation.view', 'review').def.label, 'function', 'the tab label is a thunk the shell re-reads')
+  assert.equal(host.labelText, '审查', 'the tab label reads as zh where no locale is bound; the count stays off the tab')
   assert.equal(host.c.calls.some((x) => x.endpoint === 'summary'), true, 'the existing summary endpoint is used')
 
   // Same expectations through the OFFICIAL Web transport face, where rpc.call
@@ -2444,7 +2448,54 @@ test('the running pill cannot be squeezed into a one-glyph column by the dock ro
   assert.equal(/colors\.turn|turnBg|turnBorder/.test(source), false, 'no plugin palette left on the chip or card')
 })
 
-test('the turn card registration serves both host slot generations (chain <=0.1.5, list 0.1.6+)', async () => {
+test('slot labels are locale thunks: en when the shell binds it, zh otherwise', () => {
+  const file = { path: 'src/a.js', name: 'a.js', cwd: 'D:/ws', ops: 1, writes: 0, edits: 1, added: 1, removed: 0, lastTime: 9 }
+  const rpc = (endpoint) => {
+    if (endpoint === 'editors') return { editors: [] }
+    if (endpoint === 'summary') return { files: [file], latestTurn: 5 }
+    if (endpoint === 'turn') return { turn: 5, files: [file] }
+    if (endpoint === 'session/list') return { result: { ok: true, value: { items: [{ sessionId: 'session-root', cwd: 'D:/ws', projections: { asOfSeq: 1 } }] } } }
+    if (endpoint === 'session/page') return { result: { ok: true, value: { records: [] } } }
+    return {}
+  }
+  // No locale service (DOM-less smoke run, or a shell without one): `zh` is the
+  // fallback, which is what every earlier release projected.
+  const plain = loadRealClient(rpc)
+  const plainView = plain.slotComp('conversation.view', 'review')
+  const plainSection = plain.slotComp('settings.section', 'diff-review')
+  assert.equal(typeof plainView.def.label, 'function', 'the tab label is a thunk, not a frozen string')
+  assert.equal(typeof plainSection.def.label, 'function', 'the settings label is a thunk too')
+  assert.equal(plainView.def.label(), '审查', 'no locale service -> zh fallback')
+  assert.equal(plainSection.def.label(), '修改审查', 'the settings row falls back too')
+
+  // The shell's own service: register() keeps our dictionaries per namespace and
+  // bind() translates against the ACTIVE language — en here, so both labels switch.
+  // The returned disposer is a no-op on purpose: the test harness runs effects
+  // eagerly, while the real one only fires on plugin teardown.
+  const dicts = new Map()
+  const stats = { register: 0, bind: 0 }
+  // The shell's dictionary shape is one table per language, so `bind` picks the
+  // ACTIVE one — `en` here — and a missing key falls through to the key itself.
+  const locale = {
+    register: (ns, table) => { stats.register++; dicts.set(ns, table); return () => {} },
+    bind: (ns) => {
+      stats.bind++
+      return (key) => {
+        const table = dicts.get(ns)
+        const dict = table && table.en
+        const translated = dict && dict[key]
+        return translated !== undefined ? translated : key
+      }
+    }
+  }
+  const bound = loadRealClient(rpc, { locale })
+  assert.ok(dicts.size > 0, `the plugin registers its dictionaries (size=${dicts.size} stats=${JSON.stringify(stats)})`)
+  assert.deepEqual(stats, { register: 1, bind: 1 }, 'one register + one bind')
+  assert.equal(bound.slotComp('conversation.view', 'review').def.label(), 'Review', 'the tab follows the interface language')
+  assert.equal(bound.slotComp('settings.section', 'diff-review').def.label(), 'Change review', 'so does the settings row')
+})
+
+test('the turn card registers the list shape only (dsh >= 0.2.1-rc.5)', async () => {
   const file = { path: 'src/a.js', name: 'a.js', cwd: 'D:/ws', ops: 1, writes: 0, edits: 1, added: 1, removed: 0, lastTime: 9 }
   const c = loadRealClient(async (endpoint) => {
     if (endpoint === 'editors') return { editors: [] }
@@ -2456,14 +2507,15 @@ test('the turn card registration serves both host slot generations (chain <=0.1.
   })
   const tail = c.slotComp('conversation.chat.turnTail')
   assert.ok(tail, 'the per-turn card is registered')
-  // 0.1.6+ (list): a stable id is mandatory — the registry stub above throws
-  // without it, exactly like the host, which is how the card went missing.
+  // The slot is a `list` on every supported host (dsh.engines.dsh >= 0.2.1-rc.5):
+  // a stable id is mandatory — the registry stub above throws without it, exactly
+  // like the host, which is how the card once went missing.
   assert.equal(typeof tail.def.id, 'string', 'the list host addresses the entry by id')
   assert.equal(typeof tail.def.order, 'number', 'the list host orders it among the contributions')
-  // <=0.1.5 (chain): `select` is the mandatory election there.
-  assert.equal(typeof tail.def.select, 'function', 'the chain host still gets its selector')
-  assert.equal(tail.def.select({ turn: { turn: 5 } }).turn, 5)
-  assert.equal(tail.def.select({ turn: {} }), null, 'a turn without a number declines')
+  // The chain-era `select` election is gone with the hosts it targeted: sending it
+  // only documented a contract no supported host reads.
+  assert.equal(tail.def.select, undefined, 'no chain-era selector on a list slot')
+  assert.equal(tail.def.priority, undefined, 'no chain-era priority on a list slot')
   // New-host props: the TurnLocation arrives directly and there is no `matched`.
   // Reading `matched.turn` alone left the card blank on 0.1.6.
   const props = { sessionId: 'session-root', turn: { turn: 5 }, seq: 3, openFile: () => {} }
@@ -3190,4 +3242,138 @@ test('the card 撤销 button arms before it reverts', async () => {
   await btn.props.onClick({ stopPropagation() {} })
   await new Promise((r) => setTimeout(r, 30))
   assert.equal(calls.includes('undo-turn'), true, 'the second click asked the host to revert')
+})
+
+// apply_patch is default-on since DSH 0.2.3 and rewrites SEVERAL files per call, so it
+// reports `operations[]` instead of {before, after}. Until this was handled the tool was
+// simply not in the tracked set: a session where the model used it showed an empty review
+// tab while the shell's own changed-files card counted the edits.
+function applyPatchExec(root, patch) {
+  return { tool: 'apply_patch', name: 'apply_patch', input: { input: patch }, agent: root }
+}
+
+test('apply_patch: one call records every completed file, and a delete reverts by unlinking', async () => {
+  const h = makeLineageCtx()
+  const sandboxDir = fileURLToPath(new URL('.', h.ctx.baseUrl))
+  const updated = join(sandboxDir, 'patch-updated.txt')
+  const added = join(sandboxDir, 'patch-added.txt')
+  const removed = join(sandboxDir, 'patch-removed.txt')
+  writeFileSync(updated, 'one\ntwo\nthree')
+  writeFileSync(removed, 'gone\nsoon')
+  const root = agentOf('session-root', {}, [{ type: 'turn/start', data: { turn: 2 } }])
+  h.setLive(root)
+  apply(h.ctx)
+
+  const patch = [
+    '*** Begin Patch',
+    '*** Update File: ' + updated,
+    '@@ -1,3 +1,3 @@',
+    ' one',
+    '-two',
+    '+TWO',
+    ' three',
+    '*** Add File: ' + added,
+    '+fresh',
+    '*** Delete File: ' + removed,
+    '*** End Patch'
+  ].join('\n')
+  const exec = applyPatchExec(root, patch)
+  // The pre-images are captured HERE, before the tool runs, exactly like str_replace_editor's.
+  h.listeners.get('tools/pre-execute')[0](exec, () => {})
+  // ...then it runs and the files change.
+  writeFileSync(updated, 'one\nTWO\nthree')
+  writeFileSync(added, 'fresh')
+  rmSync(removed)
+  h.listeners.get('tools/result')[0](exec, {
+    value: {
+      phase: 'commit',
+      affectedPaths: [updated, added, removed],
+      operations: [
+        { index: 0, kind: 'update', path: updated, patchLine: 3, status: 'completed' },
+        { index: 1, kind: 'add', path: added, status: 'completed' },
+        { index: 2, kind: 'delete', path: removed, status: 'completed' }
+      ]
+    }
+  })
+
+  const channel = h.routes.find((r) => r.path === '/diff-review')
+  const summary = rpcValue(await rpcCall(channel, 'summary', { session: root.id }))
+  const byPath = new Map(summary.files.map((f) => [f.path, f]))
+  assert.ok(byPath.has(updated), 'the updated file is a recorded change')
+  assert.ok(byPath.has(added), 'so is the added one')
+  assert.ok(byPath.has(removed), 'and the deleted one')
+  assert.equal(byPath.get(updated).added, 1, 'the update counts its own line change')
+  assert.equal(byPath.get(updated).removed, 1)
+  assert.equal(byPath.get(added).added, 1)
+  assert.equal(byPath.get(removed).removed, 2, 'a delete is two removed lines')
+  assert.equal(byPath.get(removed).added, 0)
+
+  // The update is stored as a whole-file rewrite, so its line numbers are real.
+  const detail = rpcValue(await rpcCall(channel, 'file', { session: root.id, path: updated }))
+  assert.equal(detail.sections[0].lineExact, true, 'the whole file is the section, so 1..N are real lines')
+  assert.equal(detail.sections[0].hunks.find((x) => x.type === 'add').b, 2, 'the changed line is line 2')
+
+  // The delete's recorded shape is what makes this revert possible at all: a null
+  // after-side tells the revert to unlink, and the captured pre-image is what it puts
+  // back. Both are proved by the outcome below rather than by reading the shard, which a
+  // successful revert has already trimmed.
+  const resp = rpcValue(await rpcCall(channel, 'revert', { session: root.id, path: removed, op: 0 }))
+  assert.equal(resp.ok, true, 'reverting the delete is allowed')
+  assert.equal(existsSync(removed), true, 'and brings the file back')
+  assert.equal(readFileSync(removed, 'utf8'), 'gone\nsoon')
+  for (const d of h.disposers) d()
+})
+
+test('apply_patch: an operation the tool did NOT complete is not recorded', async () => {
+  const h = makeLineageCtx()
+  const sandboxDir = fileURLToPath(new URL('.', h.ctx.baseUrl))
+  const kept = join(sandboxDir, 'patch-kept.txt')
+  const rejected = join(sandboxDir, 'patch-rejected.txt')
+  writeFileSync(kept, 'x')
+  writeFileSync(rejected, 'y')
+  const root = agentOf('session-root', {}, [{ type: 'turn/start', data: { turn: 1 } }])
+  h.setLive(root)
+  apply(h.ctx)
+  const exec = applyPatchExec(root, '*** Begin Patch\n*** Update File: ' + kept + '\n*** End Patch')
+  h.listeners.get('tools/pre-execute')[0](exec, () => {})
+  writeFileSync(kept, 'z')
+  h.listeners.get('tools/result')[0](exec, {
+    value: {
+      phase: 'commit',
+      operations: [
+        { index: 0, kind: 'update', path: kept, status: 'completed' },
+        { index: 1, kind: 'update', path: rejected, status: 'failed', message: 'context did not match' }
+      ]
+    }
+  })
+  const channel = h.routes.find((r) => r.path === '/diff-review')
+  const summary = rpcValue(await rpcCall(channel, 'summary', { session: root.id }))
+  assert.deepEqual(summary.files.map((f) => f.path), [kept], 'a rejected operation changed nothing')
+  for (const d of h.disposers) d()
+})
+
+test('apply_patch: a move is a delete of the source plus a create of the destination', async () => {
+  const h = makeLineageCtx()
+  const sandboxDir = fileURLToPath(new URL('.', h.ctx.baseUrl))
+  const source = join(sandboxDir, 'patch-moved-old.txt')
+  const destination = join(sandboxDir, 'patch-moved-new.txt')
+  writeFileSync(source, 'payload')
+  const root = agentOf('session-root', {}, [{ type: 'turn/start', data: { turn: 1 } }])
+  h.setLive(root)
+  apply(h.ctx)
+  const exec = applyPatchExec(root, '*** Begin Patch\n*** Update File: ' + source + '\n*** Move to: ' + destination + '\n*** End Patch')
+  h.listeners.get('tools/pre-execute')[0](exec, () => {})
+  writeFileSync(destination, 'payload')
+  rmSync(source)
+  h.listeners.get('tools/result')[0](exec, {
+    value: {
+      phase: 'commit',
+      operations: [{ index: 0, kind: 'move', path: source, destination, status: 'completed' }]
+    }
+  })
+  const channel = h.routes.find((r) => r.path === '/diff-review')
+  const summary = rpcValue(await rpcCall(channel, 'summary', { session: root.id }))
+  assert.deepEqual(summary.files.map((f) => f.path).sort(), [destination, source].sort(), 'both ends of the move are recorded')
+  assert.equal(existsSync(destination), true)
+  for (const d of h.disposers) d()
 })

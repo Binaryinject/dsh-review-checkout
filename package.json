@@ -1,6 +1,6 @@
 {
   "name": "dsh-review-checkout",
-  "version": "1.0.6",
+  "version": "1.1.0",
   "description": "File-change review for DeepSeek Harness sessions: per-turn change cards styled like the official deliverables card with one-click per-turn revert, a turn-scoped review tab (draggable split diff, syntax highlighting, real line numbers), and a three-step open chain (chosen editor at the line -> OS default app -> built-in preview).",
   "type": "module",
   "main": "lib/index.js",
@@ -11,7 +11,6 @@
     "./package.json": "./package.json"
   },
   "dependencies": {
-    "@deepseek-ai/dsh-home-paths": "^0.1.1-rc.2",
     "diff": "^9.0.0"
   },
   "peerDependencies": {
@@ -25,6 +24,9 @@
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "engines": {
+      "dsh": ">=0.2.1-rc.5 <0.3.0-0 || >=0.3.0-rc.1 <1.0.0"
     },
     "client": {
       "inject": [

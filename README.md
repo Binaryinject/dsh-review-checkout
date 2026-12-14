@@ -145,6 +145,21 @@ docs/open-fence-empty-state-diagnosis.md  「目标路径不在本次会话记�
 
 ## 更新日志
 
+### 1.1.0
+
+适配 DSH 0.3（桌面版 0.3.0-rc.1）。
+
+- **支持 `apply_patch`**：该工具从 0.2.3-alpha.2 起默认跟随 `edit` 开启，一次可改多个文件，返回 `operations[]`（每个文件一条 `add` / `update` / `delete` / `move`，各带 `status`）而不是单个 `{before, after}`。旧版本的追踪只认 `write` / `edit` / `str_replace_editor`，所以一次 `apply_patch` 会话在审查 tab 里是空白，而壳自己的变更卡片照样计数。现在：pre-execute 阶段按 patch 文本里的 `*** Update File:` / `*** Delete File:` 抓取每个文件的前像（按 `exec` 键存在 WeakMap 里，与 `str_replace_editor` 同一机制），result 阶段只记 `status === 'completed'` 的操作——`add` 记为新建、`update` 记为带两侧快照的整文件改写、`delete` 记为 `after: null`（撤回即 unlink）、`move` 拆成源文件删除 + 目标文件新建。一次调用改 N 个文件就是 N 条记录，共用同一套存储上限、切边打包与分片追加。
+- **整文件改写的 section 现在显示真实 diff**：`write` 覆盖已有文件（以及 `apply_patch` 的 `update`）两侧快照齐全，section 改为对两侧做 diff，而不是把整个文件当新增行渲染——后者看不出到底改了什么。真正的新建（`before === null`）仍按全文新增展示。宿主与客户端镜像同步改动。
+- **`openView` 不再传 focus 字符串**：0.2.3-alpha.2 起 focus 是 `{kind, ...}` 值对象、由 view 用 `accepts` 声明能接受的 kind。本插件的 tab 不接受任何 focus，旧调用传的 `'diff-review'` 虽然今天仍能切过去，但 `restoredViewRequest` 会丢弃没有 `kind` 的 focus，恢复会话时请求失效。改为只传 view id。
+- **`dsh.engines.dsh` 显式覆盖 0.3 线**：`>=0.2.1-rc.5 <0.3.0-0 || >=0.3.0-rc.1 <1.0.0`。semver 的 prerelease 规则下，`>=0.2.1-rc.5 <1.0.0` 对 `0.3.0-rc.1` 判定为 **false**（range 里没有 0.3.0 的 prerelease 比较器），插件市场因此把运行在 0.3.0-rc.1 上的本插件标成不兼容。用市场自己的 `deriveHostCompatibility()` 复核：`0.3.0-rc.1 → compatible`。
+
+### 1.0.7
+
+- **修复插件市场把本插件标成「不支持当前 DSH」**：包把 `@deepseek-ai/dsh-home-paths` 声明为普通 `dependencies`（`^0.1.1-rc.2`）。该包在 DSH 的锁步 0.x 版本线上，市场据此认为「插件要求 DSH ^0.1.1-rc.2」，在 0.2.x 运行时上一律显示红标不兼容（它担心 pnpm 把声明的副本 hoist 到宿主之上，判定本身是对的）。现在把那段三行的路径规则内联进插件（`$DSH_HOME` 非空优先，否则 `~/.dsh`，行为与原来一致），`dependencies` 只剩 `diff`，并显式声明 `dsh.engines.dsh: ">=0.2.1-rc.5 <1.0.0"`。用市场同一套判定函数复核：`0.2.1-rc.5 → compatible`。
+- **tab 与设置行跟随界面语言**：`conversation.view` 和 `settings.section` 的 `label` 改为 thunk，读壳的 `locale` 服务（注册 `zh` / `en` 两份字典，键 `view.review` / `section.title`）。壳没有该服务、或注册被拒时，thunk 仍回落中文，不会因为翻译缺失而显示成键名。DSH ≥ 0.2.2-rc.5 在每次投影时重读 thunk，切语言后无需重新注册。
+- **清理 chain 时代的 `turnTail` 选项**：`conversation.chat.turnTail` 在 0.2.1-rc.5 起只有 `list` 语义，注册只保留 `id` 与 `order`，去掉不再参与投影的 `priority` 与 `select`。
+
 ### 1.0.4
 
 适配 DSH 0.2（桌面版 0.2.2-rc.3 / client 0.2.x）；包含 1.0.2 / 1.0.3 的全部修复。
