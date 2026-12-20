@@ -945,3 +945,12 @@ test('loadShards tolerates a missing directory and unrelated files', () => {
   assert.equal(sessions.size, 0)
   rmSync(dir, { recursive: true, force: true })
 })
+
+test('package.json declares top-level engines.dsh and carries no lockstep @deepseek-ai/dsh* dependencies', () => {
+  const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+  assert.equal(pkg.engines && pkg.engines.dsh, '>=0.2.1-rc.5 <1.0.0')
+  assert.equal(pkg.dsh && pkg.dsh.engines, undefined)
+  for (const dep of Object.keys(pkg.dependencies || {})) {
+    assert.equal(/^@deepseek-ai\/dsh(?:-|$)/.test(dep), false, `lockstep host package ${dep} must not be in dependencies`)
+  }
+})

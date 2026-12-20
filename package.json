@@ -25,9 +25,6 @@
     "bundle": {
       "patch": "./cordis.patch.yml"
     },
-    "engines": {
-      "dsh": ">=0.2.1-rc.5 <0.3.0-0 || >=0.3.0-rc.1 <1.0.0"
-    },
     "client": {
       "inject": [
         "@deepseek-ai/dsh-client-connection",
@@ -66,6 +63,7 @@
   },
   "author": "dsh-review-checkout contributors <dsh-review-checkout@users.noreply.github.com>",
   "engines": {
-    "node": ">=18"
+    "node": ">=18",
+    "dsh": ">=0.2.1-rc.5 <1.0.0"
   }
 }

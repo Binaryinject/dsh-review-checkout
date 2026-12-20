@@ -144,12 +144,12 @@ docs/open-fence-empty-state-diagnosis.md  「目标路径不在本次会话记�
 
 ### 1.1.0
 
-适配 DSH 0.3（桌面版 0.3.0-rc.1）。
+适配 DSH 0.3（桌面版 0.3.0-rc.1 ~ 0.3.0-rc.4）。
 
 - **支持 `apply_patch`**：该工具从 0.2.3-alpha.2 起默认跟随 `edit` 开启，一次可改多个文件，返回 `operations[]`（每个文件一条 `add` / `update` / `delete` / `move`，各带 `status`）而不是单个 `{before, after}`。旧版追踪只认 `write` / `edit` / `str_replace_editor`，因此一次 `apply_patch` 会话在审查 tab 里是空白，而壳自己的变更卡片照样计数。现在：pre-execute 阶段按 patch 文本里的 `*** Update File:` / `*** Delete File:` 抓取每个文件的前像（按 `exec` 键存在 WeakMap，与 `str_replace_editor` 同一机制），result 阶段只记 `status === 'completed'` 的操作——`add` 记为新建、`update` 记为带两侧快照的整文件改写、`delete` 记为 `after: null`（撤回即 unlink）、`move` 拆成源文件删除 + 目标文件新建。
 - **整文件改写的 section 显示真实 diff**：`write` 覆盖已有文件（以及 `apply_patch` 的 `update`）两侧快照齐全时，section 改为对两侧做 diff，而不是把整个文件当新增行渲染。真正的新建（`before === null`）仍按全文新增展示。
 - **`openView` 不再传 focus 字符串**：focus 从 0.2.3-alpha.2 起是 `{kind, ...}` 值对象；本插件的 tab 不接受任何 focus，改为只传 view id，以免恢复会话时 `restoredViewRequest` 丢弃请求。
-- **`dsh.engines.dsh` 显式覆盖 0.3 线**：`>=0.2.1-rc.5 <0.3.0-0 || >=0.3.0-rc.1 <1.0.0`。semver 的 prerelease 规则下，旧 range 对 `0.3.0-rc.1` 判定为 false，插件市场因此标红不兼容；用市场自己的 `deriveHostCompatibility()` 复核已为 `compatible`。
+- **顶层 `engines.dsh` 覆盖 0.2 / 0.3 线**：按官方 `DshPackageManifest` 规范在顶层声明 `engines.dsh: ">=0.2.1-rc.5 <1.0.0"`（宿主 `dsh-app-boot`、官方市场与 `dshmarket` 均以 `includePrerelease: true` 校验顶层 `engines.dsh`），同时覆盖 `0.2.1-rc.5` 起的 `0.2.x` 与 `0.3.x`（含 `0.3.0-alpha.x` / `0.3.0-rc.x`）全部版本。
 
 ### 1.0.7
 
