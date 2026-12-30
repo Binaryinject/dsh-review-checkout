@@ -45,6 +45,7 @@ dsh plugin add dsh-review-checkout          # 或从 DSH 插件市场安装
 ### 审查 tab（会话视图）
 
 - **范围**：任意一轮 / 「全部修改」（会话累计）。
+- **外部改动（只读）**：宿主订阅官方 `session/event` 的 `workspace/changes`，把未经过 `write`/`edit`/`apply_patch` 等工具记录的文件变动（如 shell 命令、子进程写入）作为 `external` 行并入列表：显示官方增删统计，点开显示官方 hunk，标记「只读」，**不能撤回**；如果某路径本插件已有自己的记录，则以本插件记录为准。
 - **双视图**：左侧文件列表 + 右侧该文件 diff；**中间分割线可左右拖动**调整比例，双击恢复响应式默认宽度（左栏最小 140px、diff 至少 260px），宽度写入 `localStorage`；面板过窄（<520px）时自动只留 diff。
 - **列表模式**：每文件一张可展开卡片，同时只展开一个，文件标题吸顶。
 - **diff**：按扩展名高亮 JS/TS/JSON/CSS/C++/C#/Java/Go/Rust/Python/YAML/Shell/CMake 等；行号是**真实文件行号**：改动发生时即从未截断的快照恢复（`lineHint`），其次用存档快照，再次用磁盘上的当前文件定位，只有三者都不可得时才标注为相对行号；每行左侧有「在编辑器中打开该行」按钮。快照被存储上限截断的记录不再允许还原（否则会把文件截断）。
@@ -60,11 +61,12 @@ dsh plugin add dsh-review-checkout          # 或从 DSH 插件市场安装
 | 顺序 | 方式 | 说明 |
 |---|---|---|
 | ① | **选中的编辑器** | 宿主 `open-with-editor`，带 `line`/`col`：VS Code / Insiders / Cursor / Windsurf / VSCodium 走 `--goto file:line:col`，JetBrains 系走 `--line N file` |
-| ② | **系统默认应用** | 官方远端 `remote.session.openWorkspacePath({path})` —— 与官方卡片「用默认应用打开」是同一条路（文件关联到 VS Code 时直接拉起它），代价是**无法定位到行** |
+| ② | **系统默认应用** | 官方远端 `remote:desktopFiles.open({path})`（0.4 起；旧宿主回退 `remote.session.openWorkspacePath({path})`）—— 与官方卡片「用默认应用打开」是同一条路（文件关联到 VS Code 时直接拉起它），代价是**无法定位到行** |
 | ③ | **右侧内置预览** | shell 自带的 preview opener，能定位到行 |
 
 - 编辑器选择器的图标取自宿主图标路由 `/open-in-app/icon/<id>`，与官方「打开方式」菜单用的是**同一枚真实应用图标**（未收录的编辑器回退字母块）。
 - ② 以前调的是 `workspaces.openPath`：**任何官方客户端组合都没有 `workspaces` 服务**（客户端 workspace controller 只有 create / rename / pin / archive，没有 openPath），那一步在 web 与桌面都静默返回 false。现已改走官方远端；同理删掉了 `dsh.client.inject` 里并不存在的 `@deepseek-ai/dsh-client-runtime`（它的 `resolveWorkspacePath` 因此永久不可用）。
+- **0.4 服务名迁移**：远端服务改用 `remote:desktopFiles` 打开默认应用、`remote:session` 读历史；旧的 `remote.session` / `remote.openWorkspacePath` 仍保留为回退，旧宿主照常工作。
 - 检测范围（Windows）：VS Code / VS Code Insiders / Cursor / Windsurf / VSCodium / Sublime Text / Notepad++ / IntelliJ IDEA / PyCharm / WebStorm；判据是 PATH 上的命令或已知安装路径存在。
 - **探测只跑一次**：结果按会话缓存 10 分钟，进入审查 tab 不会重复探测；装了新编辑器可在下拉里点「**重新检测编辑器**」。
 
@@ -78,20 +80,24 @@ dsh plugin add dsh-review-checkout          # 或从 DSH 插件市场安装
 
 - diff 与角标颜色：深浅两套预设（各 8 色）+ 一键预设，`localStorage` 持久化。
 - 「隐藏官方『已编辑 N 个文件』卡片」开关（默认开）。
+- 「监听工作区外部文件改动」（`watchExternal`，**默认关**）：开启后宿主用官方 `ctx.fs.watch` 监听每个会话的工作区 `cwd` 以及已记录文件所在目录（每会话最多 32 个目录），不递归子目录；400ms 防抖后用 pre/post 快照生成只读 `external` 行，作为官方 `workspace/changes` 快照之外的补充。官方快照到达同一轮/同一文件时会去重，优先官方记录。忽略 `.git`、`node_modules`、`dist`、`build`、`.next`、`out`、`coverage`、`target`、`__pycache__`、`vendor` 等目录与 `*.log`/`*.tmp`/`*.swp`/`~` 等文件。关闭开关会立刻释放监听。监听产生的条目只读，不写入可撤回记录，也不改变 `diff_review_revert`。开关状态同样存在宿主侧 `settings.json`。
 - 「往全局 AGENTS.md 注入『用简体中文思考』规则」开关（**默认开**）：宿主把一段规则写进 `~/.dsh/AGENTS.md`（不存在则创建）。**生效时机：无需重启**——DSH 每次请求都会重新读取该文件，当前会话也会收到"指令已更新"（设置页也写了这句提示）；只有插件自身宿主代码的更新才需要重启 DSH。段落用 `<!-- dsh-review-checkout:zh-thinking:start/end -->` 标记：重复注入幂等、关掉开关只移除这一段、你自己写的内容一个字节都不动；若文件里**已经有**等价规则（例如手写的"始终使用简体中文进行思考"），则只报告"未重复写入"。开关状态存在宿主侧（`diff-review-state/settings.json`），所以重启后依然一致。
 - 记录占用与「清空本会话的修改记录」**不在设置页**：它们都搬到了审核 tab 的工具条上（见「审查 tab」一节）。
 
 ## 工作原理
 
 ```
-tools/result 事件 ──► lib/index.js（Host）
-      │                  记录 write/edit 的 op（含改动前后快照，单条上限 120k 字符、每文件 100 条）
+tools/pre-execute / fs/*-intent / tools/result ──► lib/index.js（Host）
+      │                  write/edit/apply_patch 走专用快照；其它工具经 fs/write-intent、fs/edit-intent、fs/delete-intent 捕获 pre-image
+      │                  记录 op（含改动前后快照，单条上限 120k 字符、每文件 100 条）
+      │                  session/event 的 workspace/changes → 官方只读 external 快照（未记录路径）
+      │                  watchExternal 开启时 ctx.fs.watch → 防抖快照补充（只读）
       │                  按 root session 聚合（子代理的改动折进父会话）
       │                  追加一行到 ~/.dsh/profiles/<profile>/diff-review-state/<session>.jsonl
       ▼
-session/follow + session/page（官方 RPC；Desktop 走 IPC 桥）
+session/follow + session/events（官方 RPC；DSH 0.4 起经 remote:session；旧宿主回退 session/page + remote.session）
       ▼
-lib/client.js（客户端）──► 每 5s 轮询重建 ──► 卡片 / 审查 tab / 小胶囊
+lib/client.js（客户端）──► 订阅 sessions.binding(sessionId).eventSource（250ms 防抖重建）+ 5s 兜底轮询 ──► 卡片 / 审查 tab / 小胶囊
                             本地转录解析作为兜底（宿主无数据或旧宿主）
 ```
 
@@ -119,11 +125,12 @@ lib/client.js（客户端）──► 每 5s 轮询重建 ──► 卡片 / 审
 | `dsh web`（0.1.6-alpha.2 及更新） | ✅ 全部功能 |
 | 旧宿主（≤0.1.5，`turnTail` 为 chain 语义） | ✅ 双代插槽注册兼容 |
 | DSH Desktop | ✅ 记录 / 卡片 / 审查视图；`webServer` 缺失时打开回落行为并给出提示 |
+| DSH 0.4.x（0.4.0-rc.2 实测） | ✅ 历史走 `session/events`、审查视图注册 `accepts:["review"]` 并传 `{kind:"review"}`、打开/定位走 `desktopFiles` |
 
 ## 开发
 
 ```bash
-npm test                 # 135 条测试（node:test，含 host 与客户端冒烟）
+npm test                 # 167 条测试（node:test，含 host 与客户端冒烟）
 npm run sync             # 把 lib/*.js 与 package.json 复制进实际被加载的 profile 副本
 ```
 
@@ -141,6 +148,19 @@ docs/open-fence-empty-state-diagnosis.md  「目标路径不在本次会话记�
 ```
 
 ## 更新日志
+
+### 1.2.0（2026-12-30）
+
+适配 DSH 0.4，并新增通用改动捕获、事件驱动刷新、官方只读快照与可选工作区监听。
+
+- **历史读取迁到 `session/events`**：`session/page` 在 0.3.0-rc.3 已移除。现在经 `remote:session`（旧的 `remote.session` 仍可回退）优先调用 `events({address, throughSeq, maxMessages}, signal)`，按 `throughSeq = oldestSeq - 1` 逐页向前翻并遵循 `hasMore`；仅当远端没有 `events` 且 RPC 的 `session/events` 失败时才回退旧的 `session/page`。
+- **审查视图重新可被官方 `openView` 打开**：0.4 的 guard 要求 view 已注册（`target === "review"`）且 `accepts` 包含 `focus.kind`。插件在 `ctx.inject(["uiConversation"])` 中注册 `{ target: "review", accepts: ["review"], create }`，并把调用从 `openView("review")` 改为 `openView("review", { kind: "review" })`。
+- **打开文件改走 `desktopFiles`**：客户端默认应用打开优先 `remote:desktopFiles.open({path})`，宿主 `reveal` 优先 `ctx.get("desktopFiles").open({path, action: "reveal"})` 并校验 `{opened:true}`；两者都保留旧 `openWorkspacePath` / `sessionController.openWorkspacePath` 及平台命令回退，老宿主不受影响。
+- **P1 通用改动捕获**：除 write/edit/str_replace_editor/apply_patch 专用分支外，宿主还挂接官方 `fs/write-intent`、`fs/edit-intent`、`fs/delete-intent`（prepend，先于 next 抓取 pre-image），并在 `tools/result` 成功时用前后快照补记普通工具/自定义工具的文件改动；失败结果不记录，已走专用分支的工具不重复记录。`buildSections` 的删除记录（`after: null`）现在会渲染被删行的 `del` hunk，而不是空的新建 section。
+- **P1 客户端事件驱动刷新**：`connectEvents` 额外订阅 `ctx.sessions.binding(sessionId).eventSource`，会话事件到达后 250ms 防抖触发 summary 重建（无需等 5s 轮询；5s 轮询保留为兜底/运行态检测）。
+- **P2 官方外部改动只读快照**：宿主监听 `session/event` 的 `workspace/changes`，通过官方 `workspaceChanges.summary()` / `diff()` 把未经过本插件记录的文件变动（shell、子进程写入等）并入审查列表（`external:true, readOnly:true`）；展示官方增删统计与 hunk，不可撤回；同一路径本插件已有记录时以本地记录为准，`summary`/`turn`/`file` 均支持。
+- **P3 可选工作区监听**：设置页新增「监听工作区外部文件改动」开关（`watchExternal`，默认关）。开启后用 `ctx.fs.watch` 监听会话 cwd 与已记录文件所在目录（不递归子目录），400ms 防抖做 pre/post 快照 diff；忽略 `.git`/`node_modules`/`dist`/`build` 等目录与 `*.log`/`*.tmp`/`*.swp` 等文件；官方 `workspace/changes` 到达同轮/同文件时去重优先官方；关闭开关或插件卸载时释放监听。
+- 测试补充：events 分页与 legacy 回退、view 定义注册与 focus kind、`desktopFiles` 默认打开与回退、host reveal 优先与回退，以及 P1/P2/P3 的 6 条新测试（167 条，166 通过 + 1 条依赖本机 DSH 的环境跳过）。
 
 ### 1.1.0
 

@@ -48,7 +48,7 @@ function clientFunction(name) {
 /** Minimal Cordis ctx with an official-shape webServer. `sessionStore` and
  *  `workspaceRegistry` are the two extra faces the path fence resolves a session's
  *  cwd through when no live agent exists. */
-function makeCtx({ withWebServer = true, sessionStore = null, workspaceRegistry = null, connection = null } = {}) {
+function makeCtx({ withWebServer = true, sessionStore = null, workspaceRegistry = null, connection = null, desktopFiles = null, sessionController = null, fs = null, workspaceChanges = null } = {}) {
   const listeners = new Map()
   const disposers = []
   const routes = []
@@ -119,6 +119,10 @@ function makeCtx({ withWebServer = true, sessionStore = null, workspaceRegistry 
       if (name === 'sessions') return sessionStore || undefined
       if (name === 'workspaceRegistry') return workspaceRegistry || undefined
       if (name === 'connection') return connection || undefined
+      if (name === 'desktopFiles') return desktopFiles || undefined
+      if (name === 'sessionController') return sessionController || undefined
+      if (name === 'fs') return fs || undefined
+      if (name === 'workspaceChanges') return workspaceChanges || undefined
       return undefined
     },
     // Cordis semantics: a dependent fiber body runs once every injected
@@ -320,8 +324,8 @@ test('apply tolerates subagent owner chains via public API (isOwnedBy probe)', (
 /** ctx whose ctx.agents behaves like the real registry: id -> live Agent, with
  *  isOwnedBy() false and an empty owner field — the production shape once the
  *  runtime owner chain is gone and only the durable session header is left. */
-function makeLineageCtx() {
-  const h = makeCtx({ withWebServer: true })
+function makeLineageCtx(opts = {}) {
+  const h = makeCtx({ withWebServer: true, ...opts })
   const live = new Map()
   h.agents.get = (id) => live.get(id)
   h.agents.list = () => [...live.values()]
@@ -778,17 +782,33 @@ function loadRealClient(rpc, opts = {}) {
   const conn = { rpc: { call: (target, endpoint, payload) => { calls.push({ endpoint, payload }); return rpc(endpoint, payload) } } }
   // `sessionsById` drives updateRunning(): the running pill only renders while the
   // session reports running, so a test that clicks it has to say so.
-  const sessionsSvc = { list: { getSnapshot: () => ({ byId: opts.sessionsById || {} }) } }
+  const sessionsSvc = {
+    list: { getSnapshot: () => ({ byId: opts.sessionsById || {} }) },
+    binding: (id) => (typeof opts.sessionBinding === 'function' ? opts.sessionBinding(id) : undefined)
+  }
   // The host registry enforces one contract per slot kind
   // (@deepseek-ai/dsh-client-ui-slots register): a `list` slot THROWS when the
   // registration carries no `id`. Mirroring that here is what catches a
   // registration that silently stops rendering when a host generation changes the
   // slot's kind (0.1.6 turned conversation.chat.turnTail from chain into list).
   const listSlots = new Set(['conversation.chat.turnTail', 'conversation.composer.dock'])
-  exports.apply({
-    get: (n) => (n === 'connection' ? conn : n === 'sessions' ? sessionsSvc : n === 'remote.session' ? (opts.remoteSession || undefined) : n === 'locale' ? (opts.locale || undefined) : undefined),
-    effect: (fn) => { const d = fn(); if (typeof d === 'function') d(); return () => {} },
+  const effectDisposers = []
+  const fakeCtx = {
+    get: (n) => (n === 'connection' ? conn : n === 'sessions' ? sessionsSvc
+      : (n === 'remote.session' || n === 'remote:session') ? (opts.remoteSession || undefined)
+      : n === 'remote:desktopFiles' ? (opts.desktopFiles || undefined)
+      : n === 'uiConversation' ? (opts.uiConversation || undefined)
+      : n === 'locale' ? (opts.locale || undefined) : undefined),
+    effect: (fn) => {
+      const d = fn()
+      if (typeof d === 'function') {
+        if (opts.keepEffects === true) effectDisposers.push(d)
+        else d()
+      }
+      return () => {}
+    },
     on: () => () => {},
+    inject: (deps, cb) => { try { cb(fakeCtx) } catch (e) {} return { dispose: () => {} } },
     slots: {
       inject: (n, cb) => { cb() },
       register: (def, Comp) => {
@@ -798,7 +818,8 @@ function loadRealClient(rpc, opts = {}) {
       }
     },
     sessions: sessionsSvc
-  })
+  }
+  exports.apply(fakeCtx)
   const slotComp = (name, id) => registered.find((r) => r.def.name === name && (id === undefined || r.def.id === id))
   const render = (el) => {
     if (!el || typeof el !== 'object' || typeof el.type !== 'function') return el
@@ -819,7 +840,10 @@ function loadRealClient(rpc, opts = {}) {
     for (const ch of tree.children || []) collect(ch, cls, out)
     return out
   }
-  return { calls, registered, slotComp, render, collect }
+  return {
+    calls, registered, slotComp, render, collect,
+    dispose: () => { for (const d of effectDisposers.splice(0)) { try { d() } catch (e) {} } }
+  }
 }
 
 test('client bundle wiring: host data drives badge + list, empty host falls back to the local parse', async () => {
@@ -844,7 +868,7 @@ test('client bundle wiring: host data drives badge + list, empty host falls back
       if (endpoint === 'summary') return wrap({ files: hostFiles, latestTurn: 7 })
       if (endpoint === 'turn') return wrap({ turn: 7, files: turnFiles })
       if (endpoint === 'session/list') return { result: { ok: true, value: { items: [{ sessionId: 'session-root', projections: { asOfSeq: 5 } }] } } }
-      if (endpoint === 'session/page') return { result: { ok: true, value: { records: LOCAL_EVENTS.map((e) => ({ event: e })) } } }
+      if (endpoint === 'session/events') return { result: { ok: true, value: { records: LOCAL_EVENTS.map((e) => ({ event: e })) } } }
       return {}
     })
     c.render(c.slotComp('conversation.session.header.actions').Comp({ sessionId: 'session-root' }))
@@ -920,7 +944,7 @@ test("client 'all' scope expands a parent+subagent file from the host (both hunk
       ] }
     }
     if (endpoint === 'session/list') return { result: { ok: true, value: { items: [{ sessionId: 'session-root', projections: { asOfSeq: 3 } }] } } }
-    if (endpoint === 'session/page') return { result: { ok: true, value: { records: LOCAL.map((e) => ({ event: e })) } } }
+    if (endpoint === 'session/events') return { result: { ok: true, value: { records: LOCAL.map((e) => ({ event: e })) } } }
     return {}
   })
   c.render(c.slotComp('conversation.session.header.actions').Comp({ sessionId: 'session-root' }))
@@ -964,7 +988,7 @@ test("client 'all' scope: expanding a host-only file goes through the file endpo
     if (endpoint === 'turn') return { turn: 7, files: [] }
     if (endpoint === 'file') return { path: payload.path, sections: [{ kind: 'write', at: 1, hunks: [{ type: 'add', a: null, b: 1, text: 'from-host' }] }] }
     if (endpoint === 'session/list') return { result: { ok: true, value: { items: [{ sessionId: 'session-root', projections: { asOfSeq: 3 } }] } } }
-    if (endpoint === 'session/page') return { result: { ok: true, value: { records: [] } } }
+    if (endpoint === 'session/events') return { result: { ok: true, value: { records: [] } } }
     return {}
   })
   c.render(c.slotComp('conversation.session.header.actions').Comp({ sessionId: 'session-root' }))
@@ -1978,7 +2002,7 @@ test("client: every change opens the editor at its line, and relative numbers ar
       if (endpoint === 'file') return { path: payload.path, sections: sections };
       if (endpoint === 'open-with-editor') return { ok: true };
       if (endpoint === 'session/list') return { result: { ok: true, value: { items: [{ sessionId: 'session-root', cwd: 'D:/ws', projections: { asOfSeq: 1 } }] } } };
-      if (endpoint === 'session/page') return { result: { ok: true, value: { records: [] } } };
+      if (endpoint === 'session/events') return { result: { ok: true, value: { records: [] } } };
       return {};
     }, { editor: { id: 'vscode', name: 'VS Code' } });
     c.render(c.slotComp('conversation.session.header.actions').Comp({ sessionId: 'session-root' }));
@@ -2052,7 +2076,7 @@ test('open-at-line falls back to the shell preview when no external editor is ch
     if (endpoint === 'turn') return { turn: 5, files: [file] };
     if (endpoint === 'file') return { path: payload.path, sections: sections };
     if (endpoint === 'session/list') return { result: { ok: true, value: { items: [{ sessionId: 'session-root', cwd: 'D:/ws', projections: { asOfSeq: 1 } }] } } };
-    if (endpoint === 'session/page') return { result: { ok: true, value: { records: [] } } };
+    if (endpoint === 'session/events') return { result: { ok: true, value: { records: [] } } };
     return {};
   }) // no editor: the shell preview is the only way to land on a line
   const shellOpens = [];
@@ -2105,7 +2129,7 @@ test('a chosen external editor opens the file at the line, not the sidebar previ
     if (endpoint === 'file') return { path: payload.path, sections: sections };
     if (endpoint === 'open-with-editor') return { ok: true };
     if (endpoint === 'session/list') return { result: { ok: true, value: { items: [{ sessionId: 'session-root', cwd: 'D:/ws', projections: { asOfSeq: 1 } }] } } };
-    if (endpoint === 'session/page') return { result: { ok: true, value: { records: [] } } };
+    if (endpoint === 'session/events') return { result: { ok: true, value: { records: [] } } };
     return {};
   }, { editor: { id: 'vscode', name: 'VS Code' } })
   const shellOpens = []
@@ -2164,7 +2188,7 @@ test('the OS default application opens the file when no editor can take it', asy
     if (endpoint === 'file') return { path: payload.path, sections: sections };
     if (endpoint === 'open-with-editor') return { ok: false, error: '编辑器 vscode 未安装或未检测到' };
     if (endpoint === 'session/list') return { result: { ok: true, value: { items: [{ sessionId: 'session-root', cwd: 'D:/ws', projections: { asOfSeq: 1 } }] } } };
-    if (endpoint === 'session/page') return { result: { ok: true, value: { records: [] } } };
+    if (endpoint === 'session/events') return { result: { ok: true, value: { records: [] } } };
     return {};
   }, { remoteSession: { openWorkspacePath: (req) => { opened.push(req.path); return Promise.resolve() } } })
   // No turn card is rendered, so no shell opener is captured: preview is unavailable
@@ -2199,7 +2223,7 @@ test('the OS default application opens the file when no editor can take it', asy
     if (endpoint === 'file') return { path: payload.path, sections: sections };
     if (endpoint === 'open-with-editor') return { ok: false, error: '编辑器 vscode 未安装或未检测到' };
     if (endpoint === 'session/list') return { result: { ok: true, value: { items: [{ sessionId: 'session-root', cwd: 'D:/ws', projections: { asOfSeq: 1 } }] } } };
-    if (endpoint === 'session/page') return { result: { ok: true, value: { records: [] } } };
+    if (endpoint === 'session/events') return { result: { ok: true, value: { records: [] } } };
     return {};
   }, { editor: { id: 'vscode', name: 'VS Code' }, remoteSession: { openWorkspacePath: (req) => { opened2.push(req.path); return Promise.resolve() } } })
   const view2 = c2.slotComp('conversation.view', 'review')
@@ -2269,7 +2293,7 @@ test('an absolute file path is never joined onto the cwd a second time', async (
     if (endpoint === 'file') return { path: payload.path, sections: sections };
     if (endpoint === 'open-with-editor') return { ok: true };
     if (endpoint === 'session/list') return { result: { ok: true, value: { items: [{ sessionId: 'session-root', cwd: 'D:/ws', projections: { asOfSeq: 1 } }] } } };
-    if (endpoint === 'session/page') return { result: { ok: true, value: { records: [] } } };
+    if (endpoint === 'session/events') return { result: { ok: true, value: { records: [] } } };
     return {};
   }, { editor: { id: 'vscode', name: 'VS Code' }, remoteSession: { openWorkspacePath: (req) => { opened.push(req.path); return Promise.resolve() } } })
   const view = c.slotComp('conversation.view', 'review')
@@ -2301,7 +2325,7 @@ test('the editor chip shows the shell’s own application icons', async () => {
       if (endpoint === 'summary') return { files: [file], latestTurn: 5 }
       if (endpoint === 'turn') return { turn: 5, files: [file] }
       if (endpoint === 'session/list') return { result: { ok: true, value: { items: [{ sessionId: 'session-root', cwd: 'D:/ws', projections: { asOfSeq: 1 } }] } } }
-      if (endpoint === 'session/page') return { result: { ok: true, value: { records: [] } } }
+      if (endpoint === 'session/events') return { result: { ok: true, value: { records: [] } } }
       return {}
     }, editor ? { editor } : {})
     const view = c.slotComp('conversation.view', 'review')
@@ -2337,7 +2361,7 @@ test('editor probing runs once, not on every review-tab visit', async () => {
     if (endpoint === 'summary') return { files: [file], latestTurn: 5 }
     if (endpoint === 'turn') return { turn: 5, files: [file] }
     if (endpoint === 'session/list') return { result: { ok: true, value: { items: [{ sessionId: 'session-root', cwd: 'D:/ws', projections: { asOfSeq: 1 } }] } } }
-    if (endpoint === 'session/page') return { result: { ok: true, value: { records: [] } } }
+    if (endpoint === 'session/events') return { result: { ok: true, value: { records: [] } } }
     return {}
   })
   const view = c.slotComp('conversation.view', 'review')
@@ -2377,7 +2401,7 @@ test('the running pill switches views through the official store action', async 
     if (endpoint === 'summary') return { files: [file], latestTurn: 5 }
     if (endpoint === 'turn') return { turn: 5, files: [file] }
     if (endpoint === 'session/list') return { result: { ok: true, value: { items: [{ sessionId: 'session-root', cwd: 'D:/ws', projections: { asOfSeq: 1 } }] } } }
-    if (endpoint === 'session/page') return { result: { ok: true, value: { records: [] } } }
+    if (endpoint === 'session/events') return { result: { ok: true, value: { records: [] } } }
     return {}
   }, { sessionsById: { 'session-root': { running: true, cwd: 'D:/ws' } } })
   const opened = []
@@ -2403,6 +2427,13 @@ test('the running pill switches views through the official store action', async 
   pillEl.props.onClick()
   assert.equal(opened.length, 1, 'the click asked the shell for the review view')
   assert.equal(opened[0][0], 'review')
+  assert.deepEqual(JSON.parse(JSON.stringify(opened[0][1])), { kind: 'review' }, 'DSH 0.2.3+ openView receives a focus object, never a bare string')
+  const defs = c.uiConversation ? c.uiConversation.views.entries() : []
+  if (defs.length) {
+    const entry = defs.find((d) => d.target === 'review')
+    assert.ok(entry, 'the review view definition is registered for the shell accepts check')
+    assert.equal(entry.accepts.includes(opened[0][1].kind), true, 'the definition accepts the focus kind we pass')
+  }
 })
 
 test('the pill is an ordinary in-flow row in the shell\'s input dock', async () => {
@@ -2416,7 +2447,7 @@ test('the pill is an ordinary in-flow row in the shell\'s input dock', async () 
     if (endpoint === 'summary') return { files: [file], latestTurn: 5 }
     if (endpoint === 'turn') return { turn: 5, files: [file] }
     if (endpoint === 'session/list') return { result: { ok: true, value: { items: [{ sessionId: 'session-root', cwd: 'D:/ws', projections: { asOfSeq: 1 } }] } } }
-    if (endpoint === 'session/page') return { result: { ok: true, value: { records: [] } } }
+    if (endpoint === 'session/events') return { result: { ok: true, value: { records: [] } } }
     return {}
   }, { sessionsById: { 'session-root': { running: true, cwd: 'D:/ws' } } })
   c.render(c.slotComp('conversation.session.header.actions').Comp({ sessionId: 'session-root' }))
@@ -2455,7 +2486,7 @@ test('slot labels are locale thunks: en when the shell binds it, zh otherwise', 
     if (endpoint === 'summary') return { files: [file], latestTurn: 5 }
     if (endpoint === 'turn') return { turn: 5, files: [file] }
     if (endpoint === 'session/list') return { result: { ok: true, value: { items: [{ sessionId: 'session-root', cwd: 'D:/ws', projections: { asOfSeq: 1 } }] } } }
-    if (endpoint === 'session/page') return { result: { ok: true, value: { records: [] } } }
+    if (endpoint === 'session/events') return { result: { ok: true, value: { records: [] } } }
     return {}
   }
   // No locale service (DOM-less smoke run, or a shell without one): `zh` is the
@@ -2502,7 +2533,7 @@ test('the turn card registers the list shape only (dsh >= 0.2.1-rc.5)', async ()
     if (endpoint === 'summary') return { files: [file], latestTurn: 5 }
     if (endpoint === 'turn') return { turn: 5, files: [file] }
     if (endpoint === 'session/list') return { result: { ok: true, value: { items: [{ sessionId: 'session-root', cwd: 'D:/ws', projections: { asOfSeq: 1 } }] } } }
-    if (endpoint === 'session/page') return { result: { ok: true, value: { records: [] } } }
+    if (endpoint === 'session/events') return { result: { ok: true, value: { records: [] } } }
     return {}
   })
   const tail = c.slotComp('conversation.chat.turnTail')
@@ -2537,7 +2568,7 @@ test('the per-turn card folds past three files, like the official card', async (
     if (endpoint === 'summary') return { files, latestTurn: 5 }
     if (endpoint === 'turn') return { turn: 5, files }
     if (endpoint === 'session/list') return { result: { ok: true, value: { items: [{ sessionId: 'session-root', cwd: 'D:/ws', projections: { asOfSeq: 1 } }] } } }
-    if (endpoint === 'session/page') return { result: { ok: true, value: { records: [] } } }
+    if (endpoint === 'session/events') return { result: { ok: true, value: { records: [] } } }
     return {}
   })
   const tail = c.slotComp('conversation.chat.turnTail')
@@ -2559,7 +2590,7 @@ test('the per-turn card folds past three files, like the official card', async (
     if (endpoint === 'summary') return { files: files.slice(0, 3), latestTurn: 5 }
     if (endpoint === 'turn') return { turn: 5, files: files.slice(0, 3) }
     if (endpoint === 'session/list') return { result: { ok: true, value: { items: [{ sessionId: 'session-root', cwd: 'D:/ws', projections: { asOfSeq: 1 } }] } } }
-    if (endpoint === 'session/page') return { result: { ok: true, value: { records: [] } } }
+    if (endpoint === 'session/events') return { result: { ok: true, value: { records: [] } } }
     return {}
   })
   const shortTail = short.slotComp('conversation.chat.turnTail')
@@ -2577,7 +2608,7 @@ test('file-type marks come from the shell primitives when that module is present
     if (endpoint === 'summary') return { files: [file], latestTurn: 5 }
     if (endpoint === 'turn') return { turn: 5, files: [file] }
     if (endpoint === 'session/list') return { result: { ok: true, value: { items: [{ sessionId: 'session-root', cwd: 'D:/ws', projections: { asOfSeq: 1 } }] } } }
-    if (endpoint === 'session/page') return { result: { ok: true, value: { records: [] } } }
+    if (endpoint === 'session/events') return { result: { ok: true, value: { records: [] } } }
     return {}
   }
   // A stand-in for the shell's FileTypeIcon: the plugin must delegate to it, at the
@@ -2629,7 +2660,7 @@ test('the plugin takes the turn cards over: official ones hidden, ours marked ap
     if (endpoint === 'summary') return { files: [file], latestTurn: 5 }
     if (endpoint === 'turn') return { turn: 5, files: [file] }
     if (endpoint === 'session/list') return { result: { ok: true, value: { items: [{ sessionId: 'session-root', cwd: 'D:/ws', projections: { asOfSeq: 1 } }] } } }
-    if (endpoint === 'session/page') return { result: { ok: true, value: { records: [] } } }
+    if (endpoint === 'session/events') return { result: { ok: true, value: { records: [] } } }
     return {}
   })
   const tail = c.slotComp('conversation.chat.turnTail')
@@ -2656,7 +2687,7 @@ test('hovering a card row previews the diff in the shell HoverCard — with the 
     if (endpoint === 'turn') return { turn: 5, files: [file] }
     if (endpoint === 'file') return { path: file.path, sections: file.sections }
     if (endpoint === 'session/list') return { result: { ok: true, value: { items: [{ sessionId: 'session-root', cwd: 'D:/ws', projections: { asOfSeq: 1 } }] } } }
-    if (endpoint === 'session/page') return { result: { ok: true, value: { records: [] } } }
+    if (endpoint === 'session/events') return { result: { ok: true, value: { records: [] } } }
     return {}
   }, { primitives })
   const tail = c.slotComp('conversation.chat.turnTail')
@@ -2706,7 +2737,7 @@ test('a shell without the HoverCard primitive leaves the card rows untouched', a
     if (endpoint === 'summary') return { files: [file], latestTurn: 5 }
     if (endpoint === 'turn') return { turn: 5, files: [file] }
     if (endpoint === 'session/list') return { result: { ok: true, value: { items: [{ sessionId: 'session-root', cwd: 'D:/ws', projections: { asOfSeq: 1 } }] } } }
-    if (endpoint === 'session/page') return { result: { ok: true, value: { records: [] } } }
+    if (endpoint === 'session/events') return { result: { ok: true, value: { records: [] } } }
     return {}
   })
   const tail = c.slotComp('conversation.chat.turnTail')
@@ -2784,7 +2815,7 @@ test('the hover preview renders the context diff, gaps included', async () => {
     if (endpoint === 'summary') return { files: [file], latestTurn: 5 }
     if (endpoint === 'turn') return { turn: 5, files: [file] }
     if (endpoint === 'session/list') return { result: { ok: true, value: { items: [{ sessionId: 'session-root', cwd: 'D:/ws', projections: { asOfSeq: 1 } }] } } }
-    if (endpoint === 'session/page') return { result: { ok: true, value: { records: [] } } }
+    if (endpoint === 'session/events') return { result: { ok: true, value: { records: [] } } }
     return {}
   }, { primitives: { HoverCard: (props) => props.anchor } })
   const tail = c.slotComp('conversation.chat.turnTail')
@@ -3026,7 +3057,7 @@ test('the review toolbar shows the record size and clears the records from there
     if (endpoint === 'summary') return { files: [file], latestTurn: 5 }
     if (endpoint === 'turn') return { turn: 5, files: [file] }
     if (endpoint === 'session/list') return { result: { ok: true, value: { items: [{ sessionId: 'session-root', cwd: 'D:/ws', projections: { asOfSeq: 1 } }] } } }
-    if (endpoint === 'session/page') return { result: { ok: true, value: { records: [] } } }
+    if (endpoint === 'session/events') return { result: { ok: true, value: { records: [] } } }
     return {}
   })
   const view = c.slotComp('conversation.view', 'review')
@@ -3058,7 +3089,7 @@ test('the review split view has a draggable divider that resizes the file list',
     if (endpoint === 'summary') return { files: [file], latestTurn: 5 }
     if (endpoint === 'turn') return { turn: 5, files: [file] }
     if (endpoint === 'session/list') return { result: { ok: true, value: { items: [{ sessionId: 'session-root', cwd: 'D:/ws', projections: { asOfSeq: 1 } }] } } }
-    if (endpoint === 'session/page') return { result: { ok: true, value: { records: [] } } }
+    if (endpoint === 'session/events') return { result: { ok: true, value: { records: [] } } }
     return {}
   })
   const view = c.slotComp('conversation.view', 'review')
@@ -3224,7 +3255,7 @@ test('the card 撤销 button arms before it reverts', async () => {
     if (endpoint === 'turn') return { turn: 5, files: [file] }
     if (endpoint === 'undo-turn') return { ok: true, message: '已撤回第 5 轮的修改（1 个文件）' }
     if (endpoint === 'session/list') return { result: { ok: true, value: { items: [{ sessionId: 'session-root', cwd: 'D:/ws', projections: { asOfSeq: 1 } }] } } }
-    if (endpoint === 'session/page') return { result: { ok: true, value: { records: [] } } }
+    if (endpoint === 'session/events') return { result: { ok: true, value: { records: [] } } }
     return {}
   })
   const tail = c.slotComp('conversation.chat.turnTail')
@@ -3376,4 +3407,448 @@ test('apply_patch: a move is a delete of the source plus a create of the destina
   assert.deepEqual(summary.files.map((f) => f.path).sort(), [destination, source].sort(), 'both ends of the move are recorded')
   assert.equal(existsSync(destination), true)
   for (const d of h.disposers) d()
+})
+
+// ── DSH 0.4 API migration ────────────────────────────────────────────────
+
+test('client: older history pages through remote:session events (session/events), never session/page', async () => {
+  const pageEvents = (start) => [
+    { seq: start, type: 'turn/start', time: start, data: { turn: start } },
+    { seq: start + 1, type: 'tool/call', time: start + 1, data: { callId: 'w' + start, name: 'write', arguments: { file_path: 'f' + start + '.js', content: 'x\n' } } },
+    { seq: start + 2, type: 'tool/result', time: start + 2, data: { callId: 'w' + start, message: {} } }
+  ]
+  const newer = pageEvents(21)
+  const olderA = pageEvents(11)
+  const olderB = pageEvents(1)
+  const asked = []
+  const remoteSession = {
+    follow: ({ address, maxMessages }) => (async function* () {
+      assert.equal(address.kind, 'session')
+      assert.equal(address.sessionId, 'session-root')
+      assert.equal(maxMessages, 100)
+      yield { type: 'snapshot', cursor: 23, hasMore: true, records: newer.map((ev) => ({ event: ev })) }
+    })(),
+    events: async (req) => {
+      asked.push(JSON.parse(JSON.stringify(req)))
+      if (req.throughSeq === 20) return { ok: true, value: { records: olderA.map((ev) => ({ event: ev })), hasMore: true } }
+      if (req.throughSeq === 10) return { ok: true, value: { records: olderB.map((ev) => ({ event: ev })), hasMore: false } }
+      return { ok: true, value: { records: [], hasMore: false } }
+    }
+  }
+  const c = loadRealClient(async (endpoint) => {
+    if (endpoint === 'editors') return { editors: [] }
+    if (endpoint === 'summary') return { files: [], latestTurn: 0 }
+    if (endpoint === 'turn') return { files: [], turn: 0 }
+    if (endpoint === 'session/list') return { result: { ok: true, value: { items: [] } } }
+    return {}
+  }, { remoteSession })
+  const view = c.slotComp('conversation.view', 'review')
+  let tree = null
+  for (let i = 0; i < 4; i++) { tree = c.render(view.Comp({ sessionId: 'session-root' })); await new Promise((r) => setTimeout(r, 60)) }
+  assert.deepEqual([...new Set(asked.map((r) => r.throughSeq))], [20, 10], 'each older page cuts at oldestSeq-1 and stops on hasMore=false')
+  for (const req of asked) {
+    assert.equal(req.address.kind, 'session')
+    assert.equal(req.address.sessionId, 'session-root')
+    assert.equal(req.maxMessages, 100)
+  }
+  assert.equal(c.calls.some((x) => x.endpoint === 'session/page'), false, 'the removed verb is never called when the remote face is present')
+  tree = c.render(view.Comp({ sessionId: 'session-root' }))
+  const select = c.collect(tree, 'cdx-turn-select')[0]
+  assert.ok(select, 'transcript rows rendered from the paged events')
+  select.props.onChange({ target: { value: 'all' } })
+  const titles = c.collect(c.render(view.Comp({ sessionId: 'session-root' })), 'cdx-fl-item').map((r) => r.props.title)
+  assert.deepEqual(titles.slice().sort(), ['f1.js', 'f11.js', 'f21.js'], 'files from snapshot and both older pages are present')
+})
+
+test('client: rpc host without a session remote falls back to session/page when session/events rejects', async () => {
+  const events = [
+    { seq: 1, type: 'turn/start', time: 1, data: { turn: 1 } },
+    { seq: 2, type: 'tool/call', time: 2, data: { callId: 'c1', name: 'write', arguments: { file_path: 'legacy.js', content: 'x\n' } } },
+    { seq: 3, type: 'tool/result', time: 3, data: { callId: 'c1', message: {} } }
+  ]
+  const c = loadRealClient(async (endpoint) => {
+    if (endpoint === 'editors') return { editors: [] }
+    if (endpoint === 'summary') return { files: [], latestTurn: 0 }
+    if (endpoint === 'turn') return { files: [], turn: 0 }
+    if (endpoint === 'session/list') return { result: { ok: true, value: { items: [{ sessionId: 'session-root', projections: { asOfSeq: 3 } }] } } }
+    if (endpoint === 'session/events') return { result: { ok: false, error: { message: 'unknown method session/events' } } }
+    if (endpoint === 'session/page') return { result: { ok: true, value: { records: events.map((ev) => ({ event: ev })), hasMore: false } } }
+    return {}
+  })
+  c.render(c.slotComp('conversation.session.header.actions').Comp({ sessionId: 'session-root' }))
+  await new Promise((r) => setTimeout(r, 60))
+  const view = c.slotComp('conversation.view', 'review')
+  let tree = null
+  for (let i = 0; i < 4; i++) { tree = c.render(view.Comp({ sessionId: 'session-root' })); await new Promise((r) => setTimeout(r, 60)) }
+  assert.equal(c.calls.some((x) => x.endpoint === 'session/events'), true, 'new verb tried first')
+  assert.equal(c.calls.some((x) => x.endpoint === 'session/page'), true, 'old host falls back to the legacy verb')
+  tree = c.render(view.Comp({ sessionId: 'session-root' }))
+  const titles = c.collect(tree, 'cdx-fl-item').map((r) => r.props.title)
+  assert.deepEqual(titles, ['legacy.js'], 'events fetched through the fallback reach the review view')
+})
+
+test('client: registers the review view definition the shell openView guard checks, and passes a focus object', async () => {
+  const defs = []
+  const uiConversation = { views: { register(def) { defs.push(def); return () => {} }, entries: () => defs } }
+  const file = { path: 'src/a.js', name: 'a.js', cwd: 'D:/ws', ops: 1, writes: 0, edits: 1, added: 1, removed: 0, lastTime: 9 }
+  const c = loadRealClient(async (endpoint) => {
+    if (endpoint === 'editors') return { editors: [] }
+    if (endpoint === 'summary') return { files: [file], latestTurn: 5 }
+    if (endpoint === 'turn') return { files: [file], turn: 5 }
+    if (endpoint === 'session/list') return { result: { ok: true, value: { items: [{ sessionId: 'session-root', cwd: 'D:/ws', projections: { asOfSeq: 1 } }] } } }
+    if (endpoint === 'session/events') return { result: { ok: true, value: { records: [] } } }
+    return {}
+  }, {
+    uiConversation,
+    sessionsById: { 'session-root': { running: true, cwd: 'D:/ws' } }
+  })
+  assert.equal(defs.length, 1, 'apply registered one conversation view definition')
+  const def = defs[0]
+  assert.equal(def.target, 'review')
+  assert.deepEqual(JSON.parse(JSON.stringify(def.accepts)), ['review'], 'accepts the focus kind we pass')
+  const builder = def.create()
+  assert.equal(typeof builder.replace, 'function', 'the assembler calls replace()')
+  assert.equal(typeof builder.apply, 'function', 'the assembler calls apply()')
+  assert.equal(typeof builder.replace({ nodes: [], timeline: [], changedTurns: [] }), 'object')
+  assert.equal(typeof builder.apply({ upserts: [], timeline: [], changedTurns: [] }), 'object')
+
+  // Mirror the official openView guard: view tab must exist and def.accepts must include focus.kind.
+  const viewTabs = c.registered.filter((r) => r.def.name === 'conversation.view').map((r) => ({ id: r.def.id }))
+  const opened = []
+  const shellOpenView = (view, focus) => {
+    if (!viewTabs.some((tab) => tab.id === view)) return false
+    const entry = uiConversation.views.entries().find((d) => d.target === view)
+    if (!entry || !Array.isArray(entry.accepts) || !entry.accepts.includes(focus && focus.kind)) return false
+    opened.push([view, JSON.parse(JSON.stringify(focus))])
+    return true
+  }
+  assert.equal(shellOpenView('review', 'jump'), false, 'a bare-string focus is rejected by the 0.4 guard')
+  c.render(c.slotComp('conversation.session.header.actions').Comp({ sessionId: 'session-root' }))
+  await new Promise((r) => setTimeout(r, 40))
+  const view = c.slotComp('conversation.view', 'review')
+  c.render(view.Comp({ sessionId: 'session-root', openView: shellOpenView }))
+  await new Promise((r) => setTimeout(r, 40))
+  const pillEl = c.render(c.slotComp('conversation.input.dock').Comp({ sessionId: 'session-root' }))
+  assert.ok(pillEl && pillEl.props && pillEl.props.className === 'cdx-pill', 'pill rendered while running')
+  pillEl.props.onClick()
+  assert.equal(opened.length, 1, 'openView accepted the call')
+  assert.deepEqual(opened[0], ['review', { kind: 'review' }])
+  assert.equal(c.registered.some((r) => r.def.name === 'conversation.view' && r.def.id === 'review'), true, 'our own view tab stays registered')
+})
+
+test('client: opening with the OS default uses desktopFiles.open and falls back to openWorkspacePath', async () => {
+  const sections = [{ kind: 'edit', at: 5, lineExact: true, lineBase: 3, hunks: [
+    { type: 'ctx', a: 3, b: 3, text: 'l3' }, { type: 'del', a: 4, b: null, text: 'l4' },
+    { type: 'add', a: null, b: 4, text: 'L4' }, { type: 'ctx', a: 5, b: 5, text: 'l5' }
+  ] }]
+  const file = { path: 'src/mid.js', name: 'mid.js', cwd: 'D:/ws', ops: 1, writes: 0, edits: 1, added: 1, removed: 0, lastTime: 9, sections }
+  const run = async (desktopImpl) => {
+    const desktopCalls = []
+    const legacyCalls = []
+    const c = loadRealClient(async (endpoint, payload) => {
+      if (endpoint === 'editors') return { editors: [] }
+      if (endpoint === 'summary') return { files: [file], latestTurn: 5 }
+      if (endpoint === 'turn') return { turn: 5, files: [file] }
+      if (endpoint === 'file') return { path: payload.path, sections }
+      if (endpoint === 'open-with-editor') return { ok: false, error: '编辑器 vscode 未安装或未检测到' }
+      if (endpoint === 'session/list') return { result: { ok: true, value: { items: [{ sessionId: 'session-root', cwd: 'D:/ws', projections: { asOfSeq: 1 } }] } } }
+      if (endpoint === 'session/events') return { result: { ok: true, value: { records: [] } } }
+      return {}
+    }, {
+      desktopFiles: { open: async (req) => { desktopCalls.push(JSON.parse(JSON.stringify(req))); return desktopImpl(req) } },
+      remoteSession: { openWorkspacePath: async (req) => { legacyCalls.push(JSON.parse(JSON.stringify(req))); } }
+    })
+    const view = c.slotComp('conversation.view', 'review')
+    let tree = null
+    for (let i = 0; i < 3; i++) { tree = c.render(view.Comp({ sessionId: 'session-root' })); await new Promise((r) => setTimeout(r, 60)) }
+    c.collect(tree, 'cdx-fl-item')[0].props.onClick()
+    await new Promise((r) => setTimeout(r, 40))
+    tree = c.render(view.Comp({ sessionId: 'session-root' }))
+    const els = []
+    const walk = (node) => {
+      if (!node || typeof node !== 'object') return
+      if (typeof node.type === 'function' && node.type.name === 'CodexLine') els.push(node)
+      for (const ch of node.children || []) walk(ch)
+    }
+    walk(tree)
+    const buttons = els.map((el) => c.render(el)).flatMap((r) => c.collect(r, 'cdx-open'))
+    assert.ok(buttons.length > 0, 'line open button present')
+    buttons[0].props.onClick()
+    await new Promise((r) => setTimeout(r, 40))
+    return { desktopCalls, legacyCalls }
+  }
+
+  const primary = await run(async () => ({ ok: true, value: { opened: true } }))
+  assert.equal(primary.desktopCalls.length, 1, 'desktopFiles.open is the primary route')
+  assert.equal(primary.desktopCalls[0].path.replace(/\\/g, '/'), 'D:/ws/src/mid.js')
+  assert.deepEqual(Object.keys(primary.desktopCalls[0]), ['path'], 'default application open sends no action (reveal is for the host reveal route)')
+  assert.equal(primary.legacyCalls.length, 0, 'legacy face is not touched when desktopFiles confirms')
+
+  const fallback = await run(async () => ({ ok: false, error: { message: 'desktop unavailable' } }))
+  assert.equal(fallback.desktopCalls.length, 1, 'desktopFiles attempted first')
+  assert.equal(fallback.legacyCalls.length, 1, 'rejected desktopFiles falls back to openWorkspacePath')
+  assert.equal(fallback.legacyCalls[0].path.replace(/\\/g, '/'), 'D:/ws/src/mid.js')
+})
+
+test('host: reveal prefers desktopFiles.open({action:"reveal"}) and falls back to the legacy session opener', async () => {
+  const workspace = track(mkdtempSync(join(tmpdir(), 'drv-reveal-')))
+  const file = join(workspace, 'a.js')
+  writeFileSync(file, 'x')
+  const boot = (opts) => {
+    const h = makeLineageCtx(opts)
+    h.setLive(agentOf('session-live', { cwd: workspace }, []))
+    apply(h.ctx)
+    return h
+  }
+  const calls = []
+  const legacy = []
+  const h1 = boot({
+    desktopFiles: { open: async (req) => { calls.push(JSON.parse(JSON.stringify(req))); return { opened: true } } },
+    sessionController: { openWorkspacePath: async (req) => { legacy.push(req) } }
+  })
+  const channel1 = h1.routes.find((r) => r.path === '/diff-review')
+  const res1 = rpcValue(await rpcCall(channel1, 'reveal', { session: 'session-live', path: file }))
+  assert.equal(res1.ok, true)
+  assert.equal(calls.length, 1, 'desktopFiles handles reveal')
+  assert.equal(calls[0].path.replace(/\\/g, '/'), file.replace(/\\/g, '/'))
+  assert.equal(calls[0].action, 'reveal')
+  assert.equal(legacy.length, 0, 'legacy route not called when desktopFiles confirms')
+  for (const d of h1.disposers) d()
+
+  const legacy2 = []
+  const h2 = boot({
+    desktopFiles: { open: async () => { throw new Error('desktop service down') } },
+    sessionController: { openWorkspacePath: async (req) => { legacy2.push(JSON.parse(JSON.stringify(req))) } }
+  })
+  const channel2 = h2.routes.find((r) => r.path === '/diff-review')
+  const res2 = rpcValue(await rpcCall(channel2, 'reveal', { session: 'session-live', path: file }))
+  assert.equal(res2.ok, true, 'legacy fallback keeps reveal working on older hosts')
+  assert.equal(legacy2.length, 1)
+  assert.equal(legacy2[0].action, 'reveal')
+  for (const d of h2.disposers) d()
+})
+
+test('host P1: generic fs intents record a non-dedicated tool edit and skip failed results', async () => {
+  const workspace = track(mkdtempSync(join(tmpdir(), 'drv-fsintent-')))
+  const file = join(workspace, 'custom.txt')
+  const failedFile = join(workspace, 'failed.txt')
+  writeFileSync(file, 'old line\n')
+  writeFileSync(failedFile, 'keep me\n')
+  const h = makeLineageCtx()
+  h.setLive(agentOf('session-root', { cwd: workspace }, [{ type: 'turn/start', data: { turn: 2 } }]))
+  apply(h.ctx)
+  const intentHandlers = h.listeners.get('fs/write-intent')
+  assert.ok(Array.isArray(intentHandlers) && intentHandlers.length >= 1, 'fs/write-intent subscriber registered')
+  const exec = { tool: 'custom_writer', name: 'custom_writer', agent: h.agents.get('session-root'), input: {} }
+  // pre-image is captured before next() performs the write
+  await intentHandlers[0](file, exec, async () => { writeFileSync(file, 'new line\nsecond\n'); return { ok: true } })
+  h.listeners.get('tools/result')[0](exec, { value: { ok: true } })
+  // a failed tool result must not record the pending change
+  const execFail = { tool: 'custom_writer', name: 'custom_writer', agent: h.agents.get('session-root'), input: {} }
+  await intentHandlers[0](failedFile, execFail, async () => { writeFileSync(failedFile, 'changed\n'); return { ok: true } })
+  h.listeners.get('tools/result')[0](execFail, { isError: true, value: { ok: false } })
+  // dedicated tools are left to their own recorder (no duplicate baseline)
+  const execDedicated = { tool: 'write', name: 'write', agent: h.agents.get('session-root'), input: { file_path: 'x.txt', content: 'x' } }
+  await intentHandlers[0](file, execDedicated, async () => undefined)
+  const channel = h.routes.find((r) => r.path === '/diff-review')
+  const summary = rpcValue(await rpcCall(channel, 'summary', { session: 'session-root' }))
+  const paths = summary.files.map((f) => f.path).sort()
+  assert.deepEqual(paths, ['custom.txt'], 'only the successful non-dedicated edit is recorded')
+  const item = summary.files[0]
+  assert.equal(item.writes, 1)
+  assert.equal(item.added, 2)
+  assert.equal(item.removed, 1)
+  const detail = rpcValue(await rpcCall(channel, 'file', { session: 'session-root', path: item.path }))
+  const flat = detail.sections.flatMap((s) => s.hunks)
+  assert.ok(flat.some((x) => x.type === 'del' && x.text === 'old line'), 'pre-image line is in the diff')
+  assert.ok(flat.some((x) => x.type === 'add' && x.text === 'new line'), 'post-image line is in the diff')
+  for (const d of h.disposers) d()
+})
+
+test('host P1: fs/edit-intent and fs/delete-intent also capture the pre-image', async () => {
+  const workspace = track(mkdtempSync(join(tmpdir(), 'drv-fsintent2-')))
+  const file = join(workspace, 'gone.txt')
+  writeFileSync(file, 'alpha\nbeta\n')
+  const h = makeLineageCtx()
+  h.setLive(agentOf('session-root', { cwd: workspace }, [{ type: 'turn/start', data: { turn: 5 } }]))
+  apply(h.ctx)
+  assert.equal(h.listeners.get('fs/edit-intent').length, 1)
+  assert.equal(h.listeners.get('fs/delete-intent').length, 1)
+  const exec = { tool: 'shaped_editor', name: 'shaped_editor', agent: h.agents.get('session-root'), input: {} }
+  await h.listeners.get('fs/delete-intent')[0]({ path: file }, exec, async () => { try { rmSync(file) } catch (e) {} ; return { ok: true } })
+  h.listeners.get('tools/result')[0](exec, { value: { ok: true } })
+  const channel = h.routes.find((r) => r.path === '/diff-review')
+  const summary = rpcValue(await rpcCall(channel, 'summary', { session: 'session-root' }))
+  assert.equal(summary.files.length, 1)
+  assert.equal(summary.files[0].removed, 3, 'deletion is diffed against the captured pre-image (splitLines keeps the trailing empty line)')
+  const detail = rpcValue(await rpcCall(channel, 'file', { session: 'session-root', path: summary.files[0].path }))
+  assert.ok(detail.sections[0].hunks.some((x) => x.type === 'del' && x.text === 'alpha'))
+  for (const d of h.disposers) d()
+})
+
+test('host P2: workspace/changes snapshots surface as read-only external rows with official hunks', async () => {
+  const workspace = track(mkdtempSync(join(tmpdir(), 'drv-external-')))
+  const h = makeLineageCtx()
+  h.setLive(agentOf('session-root', { cwd: workspace }, [{ type: 'turn/start', data: { turn: 1 } }]))
+  const summaries = new Map()
+  const diffs = new Map()
+  const workspaceChanges = {
+    summary(sessionId, seq) { return summaries.get(seq) },
+    async diff(sessionId, seq, index) { return diffs.get(seq + ':' + index) }
+  }
+  const h2 = makeLineageCtx({ workspaceChanges })
+  h2.setLive(agentOf('session-root', { cwd: workspace }, [{ type: 'turn/start', data: { turn: 1 } }]))
+  apply(h2.ctx)
+  const channel = h2.routes.find((r) => r.path === '/diff-review')
+  const handlers = h2.listeners.get('session/event')
+  assert.ok(Array.isArray(handlers) && handlers.length >= 1, 'session/event subscriber registered')
+  const sessionObj = { id: 'session-root', header: { id: 'session-root', cwd: workspace } }
+  const event = { seq: 12, type: 'workspace/changes', time: 1000 }
+  summaries.set(12, { cwd: workspace, turn: 2, files: [{ path: 'ext.txt', display: 'ext.txt', added: 2, deleted: 1 }] })
+  diffs.set('12:0', { kind: 'text', hunks: [{ oldStart: 1, newStart: 1, oldLines: 2, newLines: 3, lines: [' ctx', '-old', '+new1', '+new2'] }] })
+  for (const cb of handlers) cb(sessionObj, event)
+  await new Promise((r) => setTimeout(r, 30))
+  const summary = rpcValue(await rpcCall(channel, 'summary', { session: 'session-root' }))
+  assert.equal(summary.files.length, 1, 'external change is listed even with no local record')
+  const item = summary.files[0]
+  assert.equal(item.external, true)
+  assert.equal(item.readOnly, true)
+  assert.equal(item.added, 2)
+  assert.equal(item.removed, 1)
+  const detail = rpcValue(await rpcCall(channel, 'file', { session: 'session-root', path: item.path }))
+  assert.equal(detail.readOnly, true)
+  assert.equal(detail.revertible, false)
+  assert.equal(detail.sections.length, 1)
+  assert.equal(detail.sections[0].kind, 'external')
+  assert.equal(detail.sections[0].external, true)
+  assert.equal(detail.sections[0].revertible, false)
+  assert.deepEqual(detail.sections[0].hunks.map((x) => x.type), ['ctx', 'del', 'add', 'add'])
+  assert.deepEqual(detail.sections[0].hunks.map((x) => x.text), ['ctx', 'old', 'new1', 'new2'])
+  // impossible to revert through this path
+  const turned = rpcValue(await rpcCall(channel, 'turn', { session: 'session-root', turn: 2 }))
+  assert.equal(turned.files.some((f) => f.external === true), true, 'turn payload includes the external row')
+  for (const d of h2.disposers) d()
+  for (const d of h.disposers) d()
+})
+
+test('host P3: watcher is opt-in, debounced, skips ignored names, and closes when disabled', async () => {
+  const workspace = track(mkdtempSync(join(tmpdir(), 'drv-watch-')))
+  const file = join(workspace, 'watched.txt')
+  const ignored = join(workspace, 'noise.log')
+  writeFileSync(file, 'a\n')
+  writeFileSync(ignored, 'x\n')
+  const watches = []
+  const fsSvc = {
+    processPath: (t) => (typeof t === 'string' ? t : (t && t.path)),
+    async resolve(target) { return { path: target } },
+    async watch(target, changed, signal) {
+      const w = { target, changed, closed: false, close: async () => { w.closed = true } }
+      watches.push(w)
+      return w.close
+    }
+  }
+  const h = makeLineageCtx({ fs: fsSvc })
+  h.setLive(agentOf('session-root', { cwd: workspace }, []))
+  apply(h.ctx)
+  const channel = h.routes.find((r) => r.path === '/diff-review')
+  // default off: a summary does not start a watcher
+  await rpcCall(channel, 'summary', { session: 'session-root' })
+  await new Promise((r) => setTimeout(r, 400))
+  assert.equal(watches.length, 0, 'no watch when watchExternal is off')
+  // turn on
+  const prefs = rpcValue(await rpcCall(channel, 'prefs-set', { session: 'session-root', watchExternal: true }))
+  assert.equal(prefs.watchExternal, true)
+  assert.equal(watches.length, 1, 'watcher opened on the workspace dir')
+  assert.equal(watches[0].target.path, workspace)
+  // external edit -> debounce -> read-only entry
+  writeFileSync(file, 'a\nb\n')
+  writeFileSync(ignored, 'x\ny\n')
+  watches[0].changed()
+  watches[0].changed()
+  await new Promise((r) => setTimeout(r, 900))
+  const summary = rpcValue(await rpcCall(channel, 'summary', { session: 'session-root' }))
+  const ext = summary.files.find((f) => f.external === true)
+  assert.ok(ext, 'watched external file appears as a read-only row')
+  assert.equal(ext.path, file)
+  assert.equal(ext.added, 1)
+  assert.equal(ext.readOnly, true)
+  assert.equal(summary.files.some((f) => f.path === ignored), false, 'ignored .log files are skipped')
+  const detail = rpcValue(await rpcCall(channel, 'file', { session: 'session-root', path: file }))
+  assert.equal(detail.readOnly, true)
+  assert.equal(detail.revertible, false)
+  assert.ok(detail.sections[0].hunks.some((x) => x.type === 'add' && x.text === 'b'))
+  // turn off -> watcher closed
+  const off = rpcValue(await rpcCall(channel, 'prefs-set', { session: 'session-root', watchExternal: false }))
+  assert.equal(off.watchExternal, false)
+  assert.equal(watches[0].closed, true, 'watcher closed on disable')
+  for (const d of h.disposers) d()
+})
+
+test('client P1: session eventSource triggers a debounced summary refresh without waiting for the poll tick', async () => {
+  const root = { id: 'session-root', path: 'src/one.js', name: 'one.js', ops: 1, writes: 1, edits: 0, added: 1, removed: 0, lastTime: 10 }
+  const subs = []
+  const unsubs = []
+  const c = loadRealClient(async (endpoint) => {
+    if (endpoint === 'editors') return { editors: [] }
+    if (endpoint === 'summary') return { files: [root], latestTurn: 1, ignoreWhitespace: false, hideGitIgnored: true, watchExternal: false }
+    if (endpoint === 'turn') return { turn: 1, files: [root] }
+    if (endpoint === 'session/events') return { result: { ok: true, value: { records: [{ event: { seq: 1, type: 'turn/start', time: 1, data: { turn: 1 } } }] } } }
+    if (endpoint === 'session/list') return { result: { ok: true, value: { items: [{ sessionId: 'session-root', projections: { asOfSeq: 5 } }] } } }
+    return {}
+  }, {
+    keepEffects: true,
+    sessionsById: { 'session-root': { running: false } },
+    sessionBinding: (id) => id === 'session-root' ? { eventSource: { subscribe(cb) { subs.push(cb); return () => { unsubs.push(cb) } } } } : undefined
+  })
+  const view = c.slotComp('conversation.view', 'review')
+  let tree = null
+  for (let i = 0; i < 4; i++) {
+    tree = c.render(view.Comp({ sessionId: 'session-root' }))
+    await new Promise((r) => setTimeout(r, 30))
+  }
+  assert.ok(subs.length >= 1, 'view subscribed to the session eventSource')
+  assert.ok(c.collect(tree, 'cdx-fl-item').length >= 1, 'rows rendered')
+  const before = c.calls.filter((x) => x.endpoint === 'summary').length
+  subs[0]() // a tool result / turn event arrives
+  await new Promise((r) => setTimeout(r, 400))
+  const after = c.calls.filter((x) => x.endpoint === 'summary').length
+  assert.ok(after > before, 'event triggered a summary refresh before the 5s poll interval')
+  c.dispose()
+})
+
+test('client P2/P3: read-only external rows load host detail, skip inline sections, and render the watch toggle', async () => {
+  const ext = { path: 'ext.txt', name: 'ext.txt', cwd: '/ws', ops: 1, writes: 0, edits: 0, added: 2, removed: 1, estimated: false, lastTime: 20, external: true, readOnly: true }
+  const detail = {
+    path: 'ext.txt', readOnly: true, external: true, revertible: false,
+    sections: [{ kind: 'external', external: true, readOnly: true, revertible: false, lineExact: true, hunks: [
+      { type: 'del', a: 1, b: null, text: 'old' },
+      { type: 'add', a: null, b: 1, text: 'new' }
+    ] }]
+  }
+  const c = loadRealClient(async (endpoint) => {
+    if (endpoint === 'editors') return { editors: [] }
+    if (endpoint === 'summary') return { files: [ext], latestTurn: 1, ignoreWhitespace: false, hideGitIgnored: true, watchExternal: true }
+    if (endpoint === 'turn') return { turn: 1, files: [ext], ignoreWhitespace: false }
+    if (endpoint === 'file') return detail
+    if (endpoint === 'prefs-set') return { ignoreWhitespace: false, hideGitIgnored: true, watchExternal: true }
+    if (endpoint === 'session/list') return { result: { ok: true, value: { items: [{ sessionId: 'session-root', projections: { asOfSeq: 5 } }] } } }
+    if (endpoint === 'session/events') return { result: { ok: true, value: { records: [] } } }
+    return {}
+  }, { keepEffects: true, sessionsById: { 'session-root': { running: false } } })
+  const view = c.slotComp('conversation.view', 'review')
+  let tree = null
+  for (let i = 0; i < 5; i++) {
+    tree = c.render(view.Comp({ sessionId: 'session-root' }))
+    await new Promise((r) => setTimeout(r, 30))
+  }
+  const rows = c.collect(tree, 'cdx-fl-item')
+  assert.ok(rows.some((r) => r.props.title.includes('ext.txt')), 'external row rendered in the list')
+  // render settings page and find the watch toggle
+  const settings = c.slotComp('settings.section')
+  assert.ok(settings, 'settings section slot registered')
+  const settingsTree = c.render(settings.Comp({}))
+  const watchBox = c.collect(settingsTree, 'drv-prefs-watch-external')[0]
+  assert.ok(watchBox, 'watchExternal checkbox present in settings')
+  assert.equal(watchBox.props.checked, true, 'checkbox reflects host prefs watchExternal')
+  c.dispose()
 })

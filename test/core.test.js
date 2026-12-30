@@ -758,13 +758,13 @@ test('plugin settings round-trip next to the shards, and loadShards ignores them
 
 test('review prefs: ignoreWhitespace defaults off, hideGitIgnored defaults on', () => {
   const dir = mkdtempSync(join(tmpdir(), 'review-prefs-'))
-  assert.deepEqual(readReviewPrefs(dir), { ignoreWhitespace: false, hideGitIgnored: true })
+  assert.deepEqual(readReviewPrefs(dir), { ignoreWhitespace: false, hideGitIgnored: true, watchExternal: false })
   assert.equal(writeReviewPrefs(dir, { ignoreWhitespace: true, hideGitIgnored: false }), true)
-  assert.deepEqual(readReviewPrefs(dir), { ignoreWhitespace: true, hideGitIgnored: false })
+  assert.deepEqual(readReviewPrefs(dir), { ignoreWhitespace: true, hideGitIgnored: false, watchExternal: false })
   // Partial patch leaves the other key alone; zhThinking stays untouched.
   writePluginSettings(dir, Object.assign({}, readPluginSettings(dir), { zhThinking: true }))
   writeReviewPrefs(dir, { ignoreWhitespace: false })
-  assert.deepEqual(readReviewPrefs(dir), { ignoreWhitespace: false, hideGitIgnored: false })
+  assert.deepEqual(readReviewPrefs(dir), { ignoreWhitespace: false, hideGitIgnored: false, watchExternal: false })
   assert.equal(readPluginSettings(dir).zhThinking, true)
   rmSync(dir, { recursive: true, force: true })
 })
